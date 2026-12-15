@@ -11,6 +11,7 @@ use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
+use esp_hal::peripherals;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 
@@ -18,6 +19,7 @@ use esp_hal::mcpwm::timer::PwmWorkingMode;
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
 use esp_hal::time::Rate;
 use joystick::{AdcError, joystick_controller_init, map_joystick_raw_to_degree};
+use rustbot_common::{MAX_ANGLE_DEGREE, MIN_ANGLE_DEGREE};
 use servos::{ServoType, servo_init};
 
 // This creates a default app-descriptor required by the esp-idf bootloader.
@@ -42,12 +44,15 @@ async fn main(spawner: Spawner) -> ! {
     // generator parameters: -o esp32 -o esp32-wroom-32 -o embassy -o unstable-hal -o log -o esp-backtrace -o vscode
 
     esp_println::logger::init_logger_from_env();
-
+    println!("main started");
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     let clock_cfg = PeripheralClockConfig::with_frequency(Rate::from_mhz(32)).unwrap();
     let mut pwm0 = McPwm::new(peripherals.MCPWM0, clock_cfg);
     let mut pwm1 = McPwm::new(peripherals.MCPWM1, clock_cfg);
+    let mut gripping = false;
+    let mut both_were_pressed = false;
+
     //Servo setup
     let mut servo_waist = servo_init(
         pwm0.operator0,
@@ -76,16 +81,35 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO22,
         ServoType::Ts90a,
     );
-    //joystick
 
+    let mut servo_wrist_roll = servo_init(
+        pwm1.operator1,
+        &pwm1.timer0,
+        peripherals.GPIO16,
+        ServoType::Ts90a,
+    );
+
+    let mut servo_grip = servo_init(
+        pwm1.operator2,
+        &pwm1.timer0,
+        peripherals.GPIO17,
+        ServoType::Ts90a,
+    );
+    let mut grip_angle: i32 = 90;
+    servo_grip.set_angle(grip_angle);
+
+    //joystick
+    println!("Initiating joysticks");
     let mut joysticks = joystick_controller_init(
         peripherals.ADC1,
         peripherals.GPIO34,
         peripherals.GPIO35,
         peripherals.GPIO32,
         peripherals.GPIO33,
+        peripherals.GPIO18,
+        peripherals.GPIO19,
     );
-
+    println!("Joystick initated");
     let mut print_vals = true;
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -109,6 +133,11 @@ async fn main(spawner: Spawner) -> ! {
         };
     };
 
+    println!(
+        "First reading:\nRX: {:?}\nRY: {:?}\nLX: {:?}\nLY: {:?}",
+        first_read.right_x, first_read.right_y, first_read.left_x, first_read.left_y
+    );
+
     let mut previous_readings = PreviousReadings {
         left_x: first_read.left_x,
         left_y: first_read.left_y,
@@ -117,64 +146,105 @@ async fn main(spawner: Spawner) -> ! {
     };
 
     loop {
-        if let Ok(joystick_readings) = joysticks.read() {
-            // samples.left_x, samples.left_y, samples.right_x, samples.right_y
+        let left_btn = joysticks.left_btn_pressed();
+        let right_btn = joysticks.right_btn_pressed();
 
-            if previous_readings
-                .right_x
-                .abs_diff(joystick_readings.right_x)
-                > DEADZONE
-            {
-                servo_shoulder.set_angle(map_joystick_raw_to_degree(joystick_readings.right_x));
-                previous_readings.right_x = joystick_readings.right_x;
-                print_vals = true;
+        while joysticks.left_btn_pressed() && joysticks.right_btn_pressed() && !gripping {
+            println!("GRIPPING");
+            grip_angle = (grip_angle + 1).min(MAX_ANGLE_DEGREE);
+            println!("Grip angle is: {:?}", grip_angle);
+            servo_grip.set_angle(grip_angle);
+            Timer::after(Duration::from_millis(20)).await;
+
+            if !joysticks.left_btn_pressed() || !joysticks.right_btn_pressed() {
+                gripping = true;
+                println!("GRIPPING IS TRUE");
             }
 
-            if previous_readings
-                .right_y
-                .abs_diff(joystick_readings.right_y)
-                > DEADZONE
-            {
-                servo_waist.set_angle(map_joystick_raw_to_degree(joystick_readings.right_y));
-                previous_readings.right_y = joystick_readings.right_y;
-                print_vals = true;
-            }
-
-            if previous_readings
-                .left_y
-                .abs_diff(joystick_readings.left_y) 
-                > DEADZONE 
-            {
-                servo_elbow.set_angle(map_joystick_raw_to_degree(joystick_readings.left_y));
-                previous_readings.left_y = joystick_readings.left_y;
-                print_vals = true;
-            }
-
-            if previous_readings
-                .left_x
-                .abs_diff(joystick_readings.left_x) 
-                > DEADZONE 
-            {
-                servo_wrist_pitch.set_angle(map_joystick_raw_to_degree(joystick_readings.left_x));
-                previous_readings.left_x = joystick_readings.left_x;
-                print_vals = true;
-            }
-
-            if print_vals {
-                print_vals = false;
-
-                println!(
-                    "left_x: {:?}
-                    left_y: {:?}
-                    right_x: {:?}
-                    right_y: {:?}",
-                    joystick_readings.left_x,
-                    joystick_readings.left_y,
-                    joystick_readings.right_x,
-                    joystick_readings.right_y
-                );
-            }
         }
+
+        while joysticks.left_btn_pressed() && joysticks.right_btn_pressed() && gripping {
+            println!("RELEASING");
+            grip_angle = (grip_angle - 1).max(MIN_ANGLE_DEGREE);
+            println!("Release angle is: {:?}", grip_angle);
+            servo_grip.set_angle(grip_angle);
+            Timer::after(Duration::from_millis(20)).await;
+
+            if !joysticks.left_btn_pressed() || !joysticks.right_btn_pressed() {
+                gripping = false;
+                println!("GRIPPING IS FALSE"); 
+            }
+           
+        }
+
+        if left_btn {
+            println!("LEFT BUTTON PRESSED");
+            servo_wrist_roll.set_pulse_width(1400);
+        } else if right_btn {
+            println!("RIGHT BUTTON PRESSED");
+            servo_wrist_roll.set_pulse_width(1600);
+        } else {
+            servo_wrist_roll.set_pulse_width(1500);
+        }
+
+        // if let Ok(joystick_readings) = joysticks.read() {
+        //     // samples.left_x, samples.left_y, samples.right_x, samples.right_y
+
+        //     if previous_readings
+        //         .right_x
+        //         .abs_diff(joystick_readings.right_x)
+        //         > DEADZONE
+        //     {
+        //         servo_shoulder.set_angle(map_joystick_raw_to_degree(joystick_readings.right_x));
+        //         previous_readings.right_x = joystick_readings.right_x;
+        //         print_vals = true;
+        //     }
+
+        //     if previous_readings
+        //         .right_y
+        //         .abs_diff(joystick_readings.right_y)
+        //         > DEADZONE
+        //     {
+        //         servo_waist.set_angle(map_joystick_raw_to_degree(joystick_readings.right_y));
+        //         previous_readings.right_y = joystick_readings.right_y;
+        //         print_vals = true;
+        //     }
+
+        //     if previous_readings
+        //         .left_y
+        //         .abs_diff(joystick_readings.left_y)
+        //         > DEADZONE
+        //     {
+        //         servo_elbow.set_angle(map_joystick_raw_to_degree(joystick_readings.left_y));
+        //         previous_readings.left_y = joystick_readings.left_y;
+        //         print_vals = true;
+        //     }
+
+        //     if previous_readings
+        //         .left_x
+        //         .abs_diff(joystick_readings.left_x)
+        //         > DEADZONE
+        //     {
+        //         servo_wrist_pitch.set_angle(map_joystick_raw_to_degree(joystick_readings.left_x));
+        //         previous_readings.left_x = joystick_readings.left_x;
+        //         print_vals = true;
+        //     }
+
+        //     if print_vals {
+        //         print_vals = false;
+
+        //         println!(
+        //             "left_x: {:?}
+        //             left_y: {:?}
+        //             right_x: {:?}
+        //             right_y: {:?}",
+        //             joystick_readings.left_x,
+        //             joystick_readings.left_y,
+        //             joystick_readings.right_x,
+        //             joystick_readings.right_y
+        //         );
+        //     }
+        // }
 
         Timer::after(Duration::from_millis(50)).await;
     }
