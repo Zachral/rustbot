@@ -32,12 +32,7 @@ const DEADZONE: u16 = 50;
     reason = "it's not unusual to allocate larger buffers etc. in main"
 )]
 
-struct PreviousReadings {
-    left_x: u16,
-    left_y: u16,
-    right_x: u16,
-    right_y: u16,
-}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     // generator version: 1.4.0
@@ -51,7 +46,6 @@ async fn main(spawner: Spawner) -> ! {
     let mut pwm0 = McPwm::new(peripherals.MCPWM0, clock_cfg);
     let mut pwm1 = McPwm::new(peripherals.MCPWM1, clock_cfg);
     let mut gripping = false;
-    let mut both_were_pressed = false;
 
     //Servo setup
     let mut servo_waist = servo_init(
@@ -125,7 +119,14 @@ async fn main(spawner: Spawner) -> ! {
 
     let first_read = loop {
         match joysticks.read() {
-            Ok(readings) => break readings,
+            Ok(readings) => {
+                servo_shoulder.set_angle(map_joystick_raw_to_degree(readings.right_x));
+                servo_waist.set_angle(map_joystick_raw_to_degree(readings.right_y));
+                servo_elbow.set_angle(map_joystick_raw_to_degree(readings.left_y));
+                servo_wrist_pitch.set_angle(map_joystick_raw_to_degree(readings.left_x));
+
+                break readings;
+            }
             Err(_) => {
                 println!("Initial joystick ADC read failed; retrying");
                 Timer::after(Duration::from_millis(100)).await;
@@ -138,12 +139,18 @@ async fn main(spawner: Spawner) -> ! {
         first_read.right_x, first_read.right_y, first_read.left_x, first_read.left_y
     );
 
-    let mut previous_readings = PreviousReadings {
-        left_x: first_read.left_x,
-        left_y: first_read.left_y,
-        right_x: first_read.right_x,
-        right_y: first_read.right_y,
-    };
+    let mut shoulder = map_joystick_raw_to_degree(first_read.right_x);
+    let mut waist = map_joystick_raw_to_degree(first_read.right_y);
+    let mut elbow = map_joystick_raw_to_degree(first_read.left_y);
+    let mut wrist_pitch = map_joystick_raw_to_degree(first_read.left_x);
+
+    fn move_joint(angle: &mut i32, reading: u16, center: u16) {
+        let deflection = i32::from(reading) - i32::from(center);
+
+        if deflection.abs() > i32::from(DEADZONE) {
+            *angle = (*angle + deflection.signum()).clamp(MIN_ANGLE_DEGREE, MAX_ANGLE_DEGREE);
+        }
+    }
 
     loop {
         let left_btn = joysticks.left_btn_pressed();
@@ -160,7 +167,6 @@ async fn main(spawner: Spawner) -> ! {
                 gripping = true;
                 println!("GRIPPING IS TRUE");
             }
-
         }
 
         while joysticks.left_btn_pressed() && joysticks.right_btn_pressed() && gripping {
@@ -172,9 +178,8 @@ async fn main(spawner: Spawner) -> ! {
 
             if !joysticks.left_btn_pressed() || !joysticks.right_btn_pressed() {
                 gripping = false;
-                println!("GRIPPING IS FALSE"); 
+                println!("GRIPPING IS FALSE");
             }
-           
         }
 
         if left_btn {
@@ -187,64 +192,20 @@ async fn main(spawner: Spawner) -> ! {
             servo_wrist_roll.set_pulse_width(1500);
         }
 
-        // if let Ok(joystick_readings) = joysticks.read() {
-        //     // samples.left_x, samples.left_y, samples.right_x, samples.right_y
+        match joysticks.read() {
+            Ok(readings) => {
+                move_joint(&mut shoulder, readings.right_x, first_read.right_x);
+                move_joint(&mut waist, readings.right_y, first_read.right_y);
+                move_joint(&mut elbow, readings.left_y, first_read.left_y);
+                move_joint(&mut wrist_pitch, readings.left_x, first_read.left_x);
 
-        //     if previous_readings
-        //         .right_x
-        //         .abs_diff(joystick_readings.right_x)
-        //         > DEADZONE
-        //     {
-        //         servo_shoulder.set_angle(map_joystick_raw_to_degree(joystick_readings.right_x));
-        //         previous_readings.right_x = joystick_readings.right_x;
-        //         print_vals = true;
-        //     }
-
-        //     if previous_readings
-        //         .right_y
-        //         .abs_diff(joystick_readings.right_y)
-        //         > DEADZONE
-        //     {
-        //         servo_waist.set_angle(map_joystick_raw_to_degree(joystick_readings.right_y));
-        //         previous_readings.right_y = joystick_readings.right_y;
-        //         print_vals = true;
-        //     }
-
-        //     if previous_readings
-        //         .left_y
-        //         .abs_diff(joystick_readings.left_y)
-        //         > DEADZONE
-        //     {
-        //         servo_elbow.set_angle(map_joystick_raw_to_degree(joystick_readings.left_y));
-        //         previous_readings.left_y = joystick_readings.left_y;
-        //         print_vals = true;
-        //     }
-
-        //     if previous_readings
-        //         .left_x
-        //         .abs_diff(joystick_readings.left_x)
-        //         > DEADZONE
-        //     {
-        //         servo_wrist_pitch.set_angle(map_joystick_raw_to_degree(joystick_readings.left_x));
-        //         previous_readings.left_x = joystick_readings.left_x;
-        //         print_vals = true;
-        //     }
-
-        //     if print_vals {
-        //         print_vals = false;
-
-        //         println!(
-        //             "left_x: {:?}
-        //             left_y: {:?}
-        //             right_x: {:?}
-        //             right_y: {:?}",
-        //             joystick_readings.left_x,
-        //             joystick_readings.left_y,
-        //             joystick_readings.right_x,
-        //             joystick_readings.right_y
-        //         );
-        //     }
-        // }
+                servo_shoulder.set_angle(shoulder);
+                servo_waist.set_angle(waist);
+                servo_elbow.set_angle(elbow);
+                servo_wrist_pitch.set_angle(wrist_pitch);
+            }
+            Err(_) => println!("Joystick ADC read failed"),
+        }
 
         Timer::after(Duration::from_millis(50)).await;
     }
