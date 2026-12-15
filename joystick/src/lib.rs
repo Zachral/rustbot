@@ -8,6 +8,8 @@ use esp_hal::{
     peripherals::ADC1,
 };
 use rustbot_common::{MAX_ANGLE_DEGREE, MIN_ANGLE_DEGREE};
+mod axis;
+pub use axis::Axis;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdcError;

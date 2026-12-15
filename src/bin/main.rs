@@ -8,17 +8,16 @@
 #![deny(clippy::large_stack_frames)]
 
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::peripherals;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 
 use esp_hal::mcpwm::timer::PwmWorkingMode;
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
 use esp_hal::time::Rate;
-use joystick::{AdcError, joystick_controller_init, map_joystick_raw_to_degree};
+use joystick::{Axis, joystick_controller_init, map_joystick_raw_to_degree};
 use rustbot_common::{MAX_ANGLE_DEGREE, MIN_ANGLE_DEGREE};
 use servos::{ServoType, servo_init};
 
@@ -26,13 +25,13 @@ use servos::{ServoType, servo_init};
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const DEADZONE: u16 = 50;
+const DEADZONE: f32 = 0.12;
+const JOINT_SPEED: f32 = 20.0; // degrees per second at full deflection
+
 #[allow(
     clippy::large_stack_frames,
     reason = "it's not unusual to allocate larger buffers etc. in main"
 )]
-
-
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     // generator version: 1.4.0
@@ -93,7 +92,6 @@ async fn main(spawner: Spawner) -> ! {
     servo_grip.set_angle(grip_angle);
 
     //joystick
-    println!("Initiating joysticks");
     let mut joysticks = joystick_controller_init(
         peripherals.ADC1,
         peripherals.GPIO34,
@@ -103,7 +101,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO18,
         peripherals.GPIO19,
     );
-    println!("Joystick initated");
+
     let mut print_vals = true;
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -139,24 +137,30 @@ async fn main(spawner: Spawner) -> ! {
         first_read.right_x, first_read.right_y, first_read.left_x, first_read.left_y
     );
 
-    let mut shoulder = map_joystick_raw_to_degree(first_read.right_x);
-    let mut waist = map_joystick_raw_to_degree(first_read.right_y);
-    let mut elbow = map_joystick_raw_to_degree(first_read.left_y);
-    let mut wrist_pitch = map_joystick_raw_to_degree(first_read.left_x);
+    let right_x = Axis::new(first_read.right_x, 4095, DEADZONE, false);
+    let right_y = Axis::new(first_read.right_y, 4095, DEADZONE, false);
+    let left_x = Axis::new(first_read.left_x, 4095, DEADZONE, false);
+    let left_y = Axis::new(first_read.left_y, 4095, DEADZONE, false);
 
-    fn move_joint(angle: &mut i32, reading: u16, center: u16) {
-        let deflection = i32::from(reading) - i32::from(center);
+    let mut shoulder = map_joystick_raw_to_degree(first_read.right_x) as f32;
+    let mut waist = map_joystick_raw_to_degree(first_read.right_y) as f32;
+    let mut elbow = map_joystick_raw_to_degree(first_read.left_y) as f32;
+    let mut wrist_pitch = map_joystick_raw_to_degree(first_read.left_x) as f32;
 
-        if deflection.abs() > i32::from(DEADZONE) {
-            *angle = (*angle + deflection.signum()).clamp(MIN_ANGLE_DEGREE, MAX_ANGLE_DEGREE);
-        }
+    let mut last_sample: Option<Instant> = None;
+
+    fn move_joint(angle: &mut f32, deflection: f32, dt_seconds: f32) {
+        *angle = (*angle + deflection * JOINT_SPEED * dt_seconds)
+            .clamp(MIN_ANGLE_DEGREE as f32, MAX_ANGLE_DEGREE as f32);
     }
 
     loop {
+        let mut paused_for_grip = false;
         let left_btn = joysticks.left_btn_pressed();
         let right_btn = joysticks.right_btn_pressed();
 
         while joysticks.left_btn_pressed() && joysticks.right_btn_pressed() && !gripping {
+            paused_for_grip = true;
             println!("GRIPPING");
             grip_angle = (grip_angle + 1).min(MAX_ANGLE_DEGREE);
             println!("Grip angle is: {:?}", grip_angle);
@@ -170,6 +174,7 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         while joysticks.left_btn_pressed() && joysticks.right_btn_pressed() && gripping {
+            paused_for_grip = true;
             println!("RELEASING");
             grip_angle = (grip_angle - 1).max(MIN_ANGLE_DEGREE);
             println!("Release angle is: {:?}", grip_angle);
@@ -181,6 +186,9 @@ async fn main(spawner: Spawner) -> ! {
                 println!("GRIPPING IS FALSE");
             }
         }
+        if paused_for_grip {
+            last_sample = None;
+        }
 
         if left_btn {
             println!("LEFT BUTTON PRESSED");
@@ -191,20 +199,41 @@ async fn main(spawner: Spawner) -> ! {
         } else {
             servo_wrist_roll.set_pulse_width(1500);
         }
-
+        
         match joysticks.read() {
             Ok(readings) => {
-                move_joint(&mut shoulder, readings.right_x, first_read.right_x);
-                move_joint(&mut waist, readings.right_y, first_read.right_y);
-                move_joint(&mut elbow, readings.left_y, first_read.left_y);
-                move_joint(&mut wrist_pitch, readings.left_x, first_read.left_x);
+                let now = Instant::now();
+                let dt_seconds = match last_sample {
+                    Some(last) => (now - last).as_millis() as f32 / 1000.0,
+                    None => 0.0,
+                };
+                last_sample = Some(now);
 
-                servo_shoulder.set_angle(shoulder);
-                servo_waist.set_angle(waist);
-                servo_elbow.set_angle(elbow);
-                servo_wrist_pitch.set_angle(wrist_pitch);
+                // Limit movement after an unexpectedly long delay.
+                let dt_seconds = dt_seconds.min(0.1);
+
+                move_joint(
+                    &mut shoulder,
+                    right_x.normalize(readings.right_x),
+                    dt_seconds,
+                );
+                move_joint(&mut waist, right_y.normalize(readings.right_y), dt_seconds);
+                move_joint(&mut elbow, left_y.normalize(readings.left_y), dt_seconds);
+                move_joint(
+                    &mut wrist_pitch,
+                    left_x.normalize(readings.left_x),
+                    dt_seconds,
+                );
+
+                servo_shoulder.set_angle(shoulder as i32);
+                servo_waist.set_angle(waist as i32);
+                servo_elbow.set_angle(elbow as i32);
+                servo_wrist_pitch.set_angle(wrist_pitch as i32);
             }
-            Err(_) => println!("Joystick ADC read failed"),
+            Err(_) => {
+                last_sample = None;
+                println!("Joystick ADC read failed");
+            }
         }
 
         Timer::after(Duration::from_millis(50)).await;
